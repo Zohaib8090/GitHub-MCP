@@ -5,7 +5,7 @@ over your GitHub account: repos, Actions runs and logs, releases and assets, bra
 Actions secrets, and a generic REST escape hatch (`gh_api`) that can call any endpoint.
 
 - **No personal access token to leak.** You sign in with GitHub (OAuth App). Your GitHub token is never stored:
-  it only exists inside AES-256-GCM encrypted access/refresh tokens that Claude holds.
+  it only exists inside AES-256-GCM encrypted access/refresh tokens held by the MCP client.
 - **No database.** Tokens, auth codes and client ids are sealed, stateless blobs. Runs fine on Render's free tier.
 - **Locked to you.** Only GitHub logins in `ALLOWED_GITHUB_USERS` can finish a login.
 - **Hardened OAuth 2.1:** PKCE (S256) required, consent page, cookie-bound state, single-use codes, refresh token
@@ -60,8 +60,9 @@ MCP client --Bearer-> /mcp              (token unsealed per request, your GitHub
 ```
 
 Access tokens last 1 hour. Claude refresh tokens last 30 days and rotate on use. Google/Gemini refresh tokens
-are stable (not rotated) for 365 days by default; set `GOOGLE_REFRESH_TOKEN_TTL` to change that lifetime.
-Revoke a token with `POST /revoke`.
+are stable (not rotated) for 365 days by default; set `GOOGLE_REFRESH_TOKEN_TTL` to change that fixed lifetime.
+Because this server is stateless, it does not extend the same refresh token's expiry on refresh; users must
+re-link after the configured lifetime. Revoke a token with `POST /revoke`.
 To log everyone out at once, change `ENCRYPTION_KEY` or revoke the app at
 GitHub -> Settings -> Applications.
 
@@ -96,7 +97,7 @@ GITHUB_TOOLSETS=all,-codespaces,-packages    # everything except these
 ```
 
 List responses are slimmed to the useful fields; pass `full: true` to any tool that has it to get the raw GitHub JSON.
-After changing the tool list, reconnect the connector (or start a new chat) so Claude refreshes it.
+After changing the tool list, reconnect the connector (or start a new chat) so your MCP client refreshes it.
 
 Destructive tools (deletes, force pushes, transfers) need no confirmation under `FULL_CONTROL=true`. With
 `FULL_CONTROL=false` they need `ENABLE_DESTRUCTIVE=true` and `confirm` set to the exact request path.
