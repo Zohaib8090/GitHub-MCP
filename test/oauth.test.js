@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 // End-to-end OAuth test: the real server talks to a mock GitHub (token exchange + /user).
 
 const REDIRECT = "http://127.0.0.1:9/cb";
+const GOOGLE_REDIRECT = "https://oauth-redirect.googleusercontent.com/r/test-app";
 const b64u = (b) => Buffer.from(b).toString("base64url");
 let mock, server, base, mockLogin = "zohaib8090";
 const githubTokensSeen = [];
@@ -60,19 +61,19 @@ const register = (uris = [REDIRECT]) => fetch(`${base}/register`, {
   body: JSON.stringify({ redirect_uris: uris, client_name: "Test client" }),
 });
 
-async function startAuthorize() {
-  const reg = await (await register()).json();
+async function startAuthorize(redirectUri = REDIRECT) {
+  const reg = await (await register([redirectUri])).json();
   const verifier = b64u(crypto.randomBytes(32));
   const challenge = b64u(crypto.createHash("sha256").update(verifier).digest());
   const q = new URLSearchParams({
-    response_type: "code", client_id: reg.client_id, redirect_uri: REDIRECT,
+    response_type: "code", client_id: reg.client_id, redirect_uri: redirectUri,
     code_challenge: challenge, code_challenge_method: "S256", state: "xyz",
   });
   const r = await fetch(`${base}/authorize?${q}`);
   assert.equal(r.status, 200);
   const html = await r.text();
   return {
-    clientId: reg.client_id, verifier,
+    clientId: reg.client_id, verifier, redirectUri,
     req: /name="req" value="([^"]+)"/.exec(html)[1],
     cookie: r.headers.get("set-cookie").split(";")[0],
   };
@@ -93,8 +94,8 @@ const tokenReq = (params) => fetch(`${base}/token`, {
   method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(params),
 });
 
-async function loginUntilCode() {
-  const a = await startAuthorize();
+async function loginUntilCode(redirectUri = REDIRECT) {
+  const a = await startAuthorize(redirectUri);
   const ap = await approve(a.req, a.cookie);
   assert.equal(ap.status, 302);
   const cb = await githubCallback(ap.headers.get("location"), a.cookie);
@@ -122,9 +123,11 @@ test("discovery documents advertise S256 PKCE and registration", async () => {
   assert.equal(pr.resource, `${base}/mcp`);
 });
 
-test("registration rejects redirect URIs on unknown hosts", async () => {
+test("registration accepts Claude and Google redirect hosts but rejects unknown hosts", async () => {
   assert.equal((await register(["https://evil.example/cb"])).status, 400);
   assert.equal((await register(["https://claude.ai/api/mcp/auth_callback"])).status, 201);
+  assert.equal((await register([GOOGLE_REDIRECT])).status, 201);
+  assert.equal((await register(["https://oauth-redirect-sandbox.googleusercontent.com/a/test"])).status, 201);
 });
 
 test("approve without the cookie nonce is rejected", async () => {
@@ -178,6 +181,31 @@ test("full flow: login, tokens, MCP call uses the user's GitHub token, refresh r
   assert.equal((await mcpCall(t2.access_token, { jsonrpc: "2.0", id: 4, method: "tools/list" })).status, 200);
   await fetch(`${base}/revoke`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token: t2.access_token }) });
   assert.equal((await mcpCall(t2.access_token, { jsonrpc: "2.0", id: 5, method: "tools/list" })).status, 401);
+});
+
+
+test("Gemini Connected Apps refresh keeps the same refresh token", async () => {
+  const { a, cb } = await loginUntilCode(GOOGLE_REDIRECT);
+  assert.equal(cb.status, 302);
+  const back = new URL(cb.headers.get("location"));
+  assert.equal(`${back.origin}${back.pathname}`, GOOGLE_REDIRECT);
+  const code = back.searchParams.get("code");
+  const tr = await tokenReq({
+    grant_type: "authorization_code", code, client_id: a.clientId,
+    redirect_uri: GOOGLE_REDIRECT, code_verifier: a.verifier,
+  });
+  assert.equal(tr.status, 200);
+  const first = await tr.json();
+  const refresh = first.refresh_token;
+  const refreshed = await tokenReq({grant_type:"refresh_token",refresh_token:refresh,client_id:a.clientId});
+  assert.equal(refreshed.status, 200);
+  const second = await refreshed.json();
+  assert.equal(second.refresh_token, refresh);
+  assert.notEqual(second.access_token, first.access_token);
+  const refreshedAgain = await tokenReq({grant_type:"refresh_token",refresh_token:refresh,client_id:a.clientId});
+  assert.equal(refreshedAgain.status, 200);
+  await fetch(`${base}/revoke`, {method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({token:refresh})});
+  assert.equal((await tokenReq({grant_type:"refresh_token",refresh_token:refresh,client_id:a.clientId})).status,400);
 });
 
 test("a GitHub account that is not on the allowlist is refused", async () => {
