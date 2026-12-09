@@ -194,7 +194,7 @@ button.ok{background:#238636;border-color:#2ea043}</style></head><body><main>
     const a = sealer.unseal("ghstate", s(req.query.state));
     const nonce = parseCookies(req)[COOKIE];
     if (!a || !nonce || !safeEq(nonce, a.nonce)) {
-      return res.status(400).type("text").send("Session expired or invalid. Start again from Claude.");
+      return res.status(400).type("text").send("Session expired or invalid. Start the MCP connection again.");
     }
     clearNonce(res);
     const back = new URL(a.ru);
