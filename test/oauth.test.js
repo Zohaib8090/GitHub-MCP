@@ -97,8 +97,12 @@ const tokenReq = (params) => fetch(`${base}/token`, {
 async function loginUntilCode(redirectUri = REDIRECT) {
   const a = await startAuthorize(redirectUri);
   const ap = await approve(a.req, a.cookie);
-  assert.equal(ap.status, 302);
-  const cb = await githubCallback(ap.headers.get("location"), a.cookie);
+  assert.equal(ap.status, 200);
+  const html = await ap.text();
+  const target = /<meta http-equiv="refresh" content="0;url=([^"]+)"/i.exec(html)?.[1];
+  assert.ok(target, "approval response must provide a same-document navigation to GitHub");
+  const location = target.replaceAll("&amp;", "&");
+  const cb = await githubCallback(location, a.cookie);
   return { a, cb };
 }
 
