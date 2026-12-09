@@ -1,6 +1,6 @@
 # GitHub-MCP
 
-A self-hosted GitHub connector for Claude (any MCP client) with **real OAuth sign-in** and optional full control
+A self-hosted GitHub connector for Claude and Gemini Apps (any compatible MCP client) with **real OAuth sign-in** and optional full control
 over your GitHub account: repos, Actions runs and logs, releases and assets, branch protection, webhooks, Pages,
 Actions secrets, and a generic REST escape hatch (`gh_api`) that can call any endpoint.
 
@@ -9,7 +9,7 @@ Actions secrets, and a generic REST escape hatch (`gh_api`) that can call any en
 - **No database.** Tokens, auth codes and client ids are sealed, stateless blobs. Runs fine on Render's free tier.
 - **Locked to you.** Only GitHub logins in `ALLOWED_GITHUB_USERS` can finish a login.
 - **Hardened OAuth 2.1:** PKCE (S256) required, consent page, cookie-bound state, single-use codes, refresh token
-  rotation with reuse detection, `/revoke`, rate limiting, redirect URIs limited to `claude.ai` / `claude.com`.
+  rotation with reuse detection, `/revoke`, rate limiting, and explicit Claude + Google redirect-host allowlists.
 
 > **Full control is the default** (`FULL_CONTROL=true`): every repo your token can reach, writes and deletes with
 > no confirmation. Anyone who can sign in as an allowed user, or hold a valid token, has that power.
@@ -29,9 +29,21 @@ Actions secrets, and a generic REST escape hatch (`gh_api`) that can call any en
    and `ENCRYPTION_KEY` (`openssl rand -base64 32`) yourself.
    The default Render URL is `https://github-mcp.onrender.com`. If Render gives you a different URL, update the
    OAuth App's callback URL to match.
-4. **Add the connector in Claude**: Settings -> Connectors -> Add custom connector ->
-   `https://YOUR-SERVICE.onrender.com/mcp`. Claude registers itself, shows a consent page, sends you through the
-   GitHub login, and you are connected. Works on web, desktop and mobile.
+4. **Add the connector in Claude** (optional): Settings -> Connectors -> Add custom connector ->
+   `https://YOUR-SERVICE.onrender.com/mcp`.
+5. **Connect Gemini Apps**:
+   - Open Gemini in a browser and go to Settings -> Connected Apps.
+   - Under Custom apps, add the MCP URL: `https://YOUR-SERVICE.onrender.com/mcp`.
+   - Gemini should discover the OAuth metadata, register itself dynamically, and send you through the
+     GitHub consent/login flow.
+   - To test/debug first, open [Gemini Apps Developer Mode](https://gemini.google.com/devmode),
+     choose **+ Create new**, enter the same HTTPS MCP URL, and select **Dynamic Client Registration**
+     in Authentication. Check the Tool Schemas and Event Log tabs.
+   - If the sign-in dialog does not render, use the redirect authentication fallback where available.
+
+   **Availability note:** Google's consumer custom-app connection currently has account and regional
+   eligibility requirements. If Connected Apps or custom apps is missing from your Gemini account,
+   the server deployment alone cannot enable that Google-side feature.
 
 Organization repos: an OAuth App needs the organization's approval (GitHub -> your org -> Settings -> Third-party
 access). Without it the org's private repos stay invisible.
@@ -39,15 +51,17 @@ access). Without it the org's private repos stay invisible.
 ## How the login works
 
 ```
-Claude --register--> /register          (stateless client id, redirect host must be claude.ai/claude.com)
-Claude --browser---> /authorize         (consent page, PKCE S256 required, cookie nonce)
+MCP client --register--> /register     (stateless client id, redirect host must be allowlisted)
+MCP client --browser---> /authorize     (consent page, PKCE S256 required, cookie nonce)
                      /authorize/approve --> github.com/login/oauth/authorize
 GitHub --browser---> /github/callback   (checks the login against ALLOWED_GITHUB_USERS)
-Claude --code------> /token             (verifies PKCE, returns sealed access + refresh tokens)
-Claude --Bearer----> /mcp               (token unsealed per request, your GitHub token used for that call)
+MCP client --code--> /token             (verifies PKCE, returns sealed access + refresh tokens)
+MCP client --Bearer-> /mcp              (token unsealed per request, your GitHub token used for that call)
 ```
 
-Access tokens last 1 hour, refresh tokens 30 days and rotate on every use. Revoke a token with `POST /revoke`.
+Access tokens last 1 hour. Claude refresh tokens last 30 days and rotate on use. Google/Gemini refresh tokens
+are stable (not rotated) for 365 days by default; set `GOOGLE_REFRESH_TOKEN_TTL` to change that lifetime.
+Revoke a token with `POST /revoke`.
 To log everyone out at once, change `ENCRYPTION_KEY` or revoke the app at
 GitHub -> Settings -> Applications.
 
