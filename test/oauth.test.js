@@ -42,7 +42,7 @@ before(async () => {
       GITHUB_CLIENT_ID: "test-client", GITHUB_CLIENT_SECRET: "test-secret",
       GITHUB_WEB_URL: mockUrl, GITHUB_API_URL: mockUrl,
       ENCRYPTION_KEY: crypto.randomBytes(32).toString("base64"),
-      ALLOWED_GITHUB_USERS: "Zohaib8090", ALLOW_LOCALHOST_REDIRECTS: "true",
+      ALLOWED_GITHUB_USERS: "Zohaib8090", ALLOWED_REDIRECT_HOSTS: "claude.ai,claude.com", ALLOW_LOCALHOST_REDIRECTS: "true",
     },
   });
   await new Promise((res, rej) => {
