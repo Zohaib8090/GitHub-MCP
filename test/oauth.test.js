@@ -141,6 +141,25 @@ test("registration keeps the allowed redirect URIs and drops the rest", async ()
   assert.equal((await register(["https://evil.example/cb", "https://evil.example/cb2"])).status, 400);
 });
 
+test("Gemini's six registered redirect URIs (3 hosts x /r/ and /a/) register, and each one can authorize", async () => {
+  const app = "user_bound_custom-mcp-abc6615e457009ddbcc34ce8";
+  const hosts = ["oauth-redirect-sandbox", "oauth-redirect-test", "oauth-redirect"];
+  const uris = ["r", "a"].flatMap((p) => hosts.map((h) => `https://${h}.googleusercontent.com/${p}/${app}`));
+  assert.equal(uris.length, 6);
+  const r = await register(uris);
+  assert.equal(r.status, 201);
+  const reg = await r.json();
+  assert.deepEqual(reg.redirect_uris, uris);
+  assert.ok(reg.client_id.length < 600, "client_id stays short");
+  for (const ru of uris) {
+    const res = await fetch(`${base}/authorize?` + new URLSearchParams({
+      response_type: "code", client_id: reg.client_id, redirect_uri: ru,
+      code_challenge: "c".repeat(43), code_challenge_method: "S256", state: "s",
+    }));
+    assert.equal(res.status, 200, ru);
+  }
+});
+
 test("a Google client may authorize with another Google redirect than it registered, but not an unknown host", async () => {
   const reg = await (await register([GOOGLE_REDIRECT])).json();
   const authorize = (redirectUri) => fetch(`${base}/authorize?` + new URLSearchParams({

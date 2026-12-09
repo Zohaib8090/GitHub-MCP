@@ -126,13 +126,16 @@ export function createOAuth(cfg, sealer, log = () => {}) {
     const b = req.body || {};
     const asked = Array.isArray(b.redirect_uris) ? b.redirect_uris.map(s) : [];
     // Keep the allowed URIs and drop the rest, so one odd extra URI cannot make a client (Gemini) fail to register.
-    const uris = asked.slice(0, 5).filter(validRedirect);
-    if (!asked.length || asked.length > 5 || !uris.length) {
-      log({ event: "register_rejected", redirect_uris: asked.slice(0, 5).map(describeUri) });
+    const uris = asked.slice(0, 20).filter(validRedirect);
+    if (!asked.length || asked.length > 20 || !uris.length) {
+      log({ event: "register_rejected", count: asked.length, redirect_uris: asked.slice(0, 20).map(describeUri) });
       return res.status(400).json({ error: "invalid_redirect_uri", error_description: "redirect_uri host is not allowed" });
     }
     const client_name = (s(b.client_name) || "MCP client").slice(0, 80);
-    const client_id = sealer.seal("client", { redirect_uris: uris, client_name }, 365 * 24 * 3600);
+    // Gemini registers six Google redirects (3 hosts x /r/ and /a/). /authorize accepts any allowed Google redirect
+    // once one is registered, so seal only the first Google one: it keeps the client_id short.
+    const sealedUris = [...uris.filter((u) => !isGoogleRedirect(u)), ...uris.filter(isGoogleRedirect).slice(0, 1)];
+    const client_id = sealer.seal("client", { redirect_uris: sealedUris, client_name }, 365 * 24 * 3600);
     res.status(201).json({
       client_id, client_name, redirect_uris: uris,
       client_id_issued_at: Math.floor(Date.now() / 1000),
