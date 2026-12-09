@@ -156,7 +156,7 @@ export function createOAuth(cfg, sealer, log = () => {}) {
     const deny = new URL(ru);
     deny.searchParams.set("error", "access_denied");
     if (s(q.state)) deny.searchParams.set("state", s(q.state));
-    res.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
+    res.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
     res.set("X-Frame-Options", "DENY");
     res.type("html").send(`<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize GitHub MCP</title>
@@ -186,7 +186,14 @@ button.ok{background:#238636;border-color:#2ea043}</style></head><body><main>
     u.searchParams.set("scope", scopes);
     u.searchParams.set("state", sealer.seal("ghstate", a, 600));
     u.searchParams.set("allow_signup", "false");
-    res.redirect(302, u.toString());
+    // A form POST that responds with a cross-origin 302 can be blocked by browsers
+    // under form-action CSP during Gemini's OAuth relay flow. Complete the POST on
+    // this origin, then navigate to GitHub with a meta refresh instead.
+    const next = esc(u.toString());
+    res.set("Cache-Control", "no-store");
+    res.status(200).type("html").send(`<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="refresh" content="0;url=${next}"><title>Continue to GitHub</title></head><body>
+<p>Continue to <a href="${next}">GitHub sign-in</a>.</p></body></html>`);
   });
 
   // ------------------------------------------------------------ GitHub callback
