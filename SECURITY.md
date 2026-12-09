@@ -11,7 +11,7 @@ This server can hold the power of your GitHub account, so treat it like a creden
 | Drive-by or CSRF authorization | Consent page, cookie-bound nonce, sealed `state`, PKCE S256 mandatory |
 | Stolen authorization code | 5 minute life, single use, bound to client, redirect URI and PKCE challenge |
 | Token theft from storage | Nothing is stored. GitHub tokens exist only inside AES-256-GCM sealed tokens (per-purpose HKDF keys + AAD) |
-| Stolen refresh token | Rotation with reuse detection, 30 day life, checked against GitHub on refresh |
+| Stolen refresh token | Claude: rotation + reuse detection, 30-day life; Gemini: stable 365-day default lifetime; both checked against GitHub on refresh |
 | Brute force | Rate limiting on every OAuth endpoint, 128-bit random identifiers, authenticated encryption |
 | Token leakage in logs | Tokens are never logged; only events and usernames |
 
@@ -20,7 +20,7 @@ This server can hold the power of your GitHub account, so treat it like a creden
 - Revocation lists live in memory. After a restart a revoked, still-unexpired token works again until it expires
   (access tokens: 1 hour). For a hard kill, rotate `ENCRYPTION_KEY` or revoke the OAuth App on GitHub.
 - Gemini refresh tokens are stable rather than rotated and have a configurable 365-day default lifetime
-  (`GOOGLE_REFRESH_TOKEN_TTL`). Revoke them through `/revoke`; rotate `ENCRYPTION_KEY` for a global logout.
+  (`GOOGLE_REFRESH_TOKEN_TTL`). This stateless implementation does not extend the token's expiry during refresh, so users must re-link after it expires. Revoke through `/revoke`; rotate `ENCRYPTION_KEY` for a global logout.
 - A GitHub OAuth App token does not expire on its own. Anyone who obtains a sealed token **and** `ENCRYPTION_KEY`
   can read it. Keep `ENCRYPTION_KEY` and `GITHUB_CLIENT_SECRET` only in your host's secret store.
 - `FULL_CONTROL=true` has no confirmations. Prefer `FULL_CONTROL=false` plus `ALLOWED_REPOS` if you only need part of it.
