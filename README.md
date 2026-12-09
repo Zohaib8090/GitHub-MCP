@@ -9,7 +9,7 @@ Actions secrets, and a generic REST escape hatch (`gh_api`) that can call any en
 - **No database.** Tokens, auth codes and client ids are sealed, stateless blobs. Runs fine on Render's free tier.
 - **Locked to you.** Only GitHub logins in `ALLOWED_GITHUB_USERS` can finish a login.
 - **Hardened OAuth 2.1:** PKCE (S256) required, consent page, cookie-bound state, single-use codes, refresh token
-  rotation with reuse detection, `/revoke`, rate limiting, and explicit Claude + Google redirect-host allowlists.
+  single-use auth codes, `/revoke`, rate limiting, and explicit Claude + Google redirect-host allowlists.
 
 > **Full control is the default** (`FULL_CONTROL=true`): every repo your token can reach, writes and deletes with
 > no confirmation. Anyone who can sign in as an allowed user, or hold a valid token, has that power.
@@ -62,7 +62,7 @@ MCP client --code--> /token             (verifies PKCE, returns sealed access + 
 MCP client --Bearer-> /mcp              (token unsealed per request, your GitHub token used for that call)
 ```
 
-Access tokens last 1 hour. Claude refresh tokens last 30 days and rotate on use. Google/Gemini refresh tokens
+Access tokens last 1 hour. Claude refresh tokens last 30 days and are renewed on every refresh; the old one stays valid, so a lost response or two sessions refreshing at once never log you out. Google/Gemini refresh tokens
 are stable (not rotated) for 365 days by default; set `GOOGLE_REFRESH_TOKEN_TTL` to change that fixed lifetime.
 Because this server is stateless, it does not extend the same refresh token's expiry on refresh; users must
 re-link after the configured lifetime. Revoke a token with `POST /revoke`.

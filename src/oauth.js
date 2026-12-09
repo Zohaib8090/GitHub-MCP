@@ -12,7 +12,7 @@ import rateLimit from "express-rate-limit";
  * - PKCE (S256) is mandatory. A consent page + cookie nonce stops drive-by authorization.
  * - Only GitHub logins listed in ALLOWED_GITHUB_USERS can finish a login.
  * - The user's GitHub token is never stored: it lives only inside AES-GCM sealed access/refresh tokens.
- * - Auth codes are single use, refresh tokens rotate with reuse detection, /revoke is supported.
+ * - Auth codes are single use, refresh tokens renew on use without burning the old one, /revoke is supported.
  */
 
 const COOKIE = "mcp_oauth_nonce";
@@ -41,7 +41,7 @@ export function createOAuth(cfg, sealer, log = () => {}) {
   } = cfg;
   const secure = baseUrl.startsWith("https://");
 
-  // jti -> exp. Holds spent auth codes, rotated refresh tokens and revoked tokens (in memory only).
+  // jti -> exp. Holds spent auth codes and revoked tokens (in memory only).
   const spent = new Map();
   setInterval(() => {
     const now = Date.now() / 1000;
@@ -66,6 +66,12 @@ export function createOAuth(cfg, sealer, log = () => {}) {
       if (u.protocol === "http:" && allowLocalhost) return ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
       return false;
     } catch { return false; }
+  };
+
+  // Host + path only (never the query), capped, for logs.
+  const describeUri = (uri) => {
+    try { const u = new URL(uri); return `${u.protocol}//${u.host}${u.pathname}`.slice(0, 200); }
+    catch { return "(not a url)"; }
   };
 
   const setNonce = (res, nonce) =>
@@ -118,8 +124,11 @@ export function createOAuth(cfg, sealer, log = () => {}) {
   r.post("/register", limiter, json, (req, res) => {
     noStore(res);
     const b = req.body || {};
-    const uris = Array.isArray(b.redirect_uris) ? b.redirect_uris.map(s) : [];
-    if (!uris.length || uris.length > 5 || !uris.every(validRedirect)) {
+    const asked = Array.isArray(b.redirect_uris) ? b.redirect_uris.map(s) : [];
+    // Keep the allowed URIs and drop the rest, so one odd extra URI cannot make a client (Gemini) fail to register.
+    const uris = asked.slice(0, 5).filter(validRedirect);
+    if (!asked.length || asked.length > 5 || !uris.length) {
+      log({ event: "register_rejected", redirect_uris: asked.slice(0, 5).map(describeUri) });
       return res.status(400).json({ error: "invalid_redirect_uri", error_description: "redirect_uri host is not allowed" });
     }
     const client_name = (s(b.client_name) || "MCP client").slice(0, 80);
@@ -139,7 +148,14 @@ export function createOAuth(cfg, sealer, log = () => {}) {
     const client = sealer.unseal("client", s(q.client_id));
     if (!client) return res.status(400).type("text").send("Unknown client. Remove and re-add this MCP connection.");
     const ru = s(q.redirect_uri);
-    if (!client.redirect_uris.includes(ru)) return res.status(400).type("text").send("redirect_uri is not registered for this client.");
+    // Gemini can send a per-connector Google redirect that differs from the one it registered, so a Google
+    // redirect is accepted when the client registered any Google redirect and the host is on the allowlist.
+    const redirectOk = client.redirect_uris.includes(ru) ||
+      (isGoogleRedirect(ru) && validRedirect(ru) && client.redirect_uris.some(isGoogleRedirect));
+    if (!redirectOk) {
+      log({ event: "authorize_redirect_rejected", redirect_uri: describeUri(ru), registered: client.redirect_uris.map(describeUri) });
+      return res.status(400).type("text").send("redirect_uri is not registered for this client.");
+    }
     const back = (error, desc) => {
       const u = new URL(ru);
       u.searchParams.set("error", error);
@@ -265,7 +281,7 @@ button.ok{background:#238636;border-color:#2ea043}</style></head><body><main>
     if (s(b.grant_type) === "refresh_token") {
       const t = sealer.unseal("refresh", s(b.refresh_token));
       if (!t) return fail("invalid_grant", "refresh token is invalid or expired");
-      if (spent.has(t.jti)) { log({ event: "refresh_reuse", user: t.sub }); return fail("invalid_grant", "refresh token already used or revoked"); }
+      if (spent.has(t.jti)) { log({ event: "refresh_revoked", user: t.sub }); return fail("invalid_grant", "refresh token was revoked"); }
       if (s(b.client_id) && s(b.client_id) !== t.cid) return fail("invalid_grant", "client mismatch");
       // If the grant was revoked on GitHub, stop here.
       try {
@@ -286,7 +302,8 @@ button.ok{background:#238636;border-color:#2ea043}</style></head><body><main>
           scope: "github",
         });
       }
-      spent.set(t.jti, t.exp); // Claude rotation: the old refresh token stops working
+      // Renew the refresh token (fresh 30 days) but do NOT burn the old one. A lost response or two sessions
+      // refreshing at once then cannot log you out. /revoke still kills the token.
       return res.json(issue(t.gh, t.sub, t.cid, t.ru));
     }
 

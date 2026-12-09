@@ -11,7 +11,7 @@ This server can hold the power of your GitHub account, so treat it like a creden
 | Drive-by or CSRF authorization | Consent page, cookie-bound nonce, sealed `state`, PKCE S256 mandatory |
 | Stolen authorization code | 5 minute life, single use, bound to client, redirect URI and PKCE challenge |
 | Token theft from storage | Nothing is stored. GitHub tokens exist only inside AES-256-GCM sealed tokens (per-purpose HKDF keys + AAD) |
-| Stolen refresh token | Claude: rotation + reuse detection, 30-day life; Gemini: stable 365-day default lifetime; both checked against GitHub on refresh |
+| Stolen refresh token | Claude: renewed on every refresh (old one is not burned), 30-day life; Gemini: stable 365-day default lifetime; both checked against GitHub on refresh |
 | Brute force | Rate limiting on every OAuth endpoint, 128-bit random identifiers, authenticated encryption |
 | Token leakage in logs | Tokens are never logged; only events and usernames |
 

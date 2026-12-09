@@ -134,6 +134,30 @@ test("registration accepts Claude and Google redirect hosts but rejects unknown 
   assert.equal((await register(["https://oauth-redirect-sandbox.googleusercontent.com/a/test"])).status, 201);
 });
 
+test("registration keeps the allowed redirect URIs and drops the rest", async () => {
+  const r = await register(["https://evil.example/cb", GOOGLE_REDIRECT, "https://claude.ai/api/mcp/auth_callback"]);
+  assert.equal(r.status, 201);
+  assert.deepEqual((await r.json()).redirect_uris, [GOOGLE_REDIRECT, "https://claude.ai/api/mcp/auth_callback"]);
+  assert.equal((await register(["https://evil.example/cb", "https://evil.example/cb2"])).status, 400);
+});
+
+test("a Google client may authorize with another Google redirect than it registered, but not an unknown host", async () => {
+  const reg = await (await register([GOOGLE_REDIRECT])).json();
+  const authorize = (redirectUri) => fetch(`${base}/authorize?` + new URLSearchParams({
+    response_type: "code", client_id: reg.client_id, redirect_uri: redirectUri,
+    code_challenge: "c".repeat(43), code_challenge_method: "S256", state: "s",
+  }));
+  assert.equal((await authorize("https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-0123456789abcdef01234567")).status, 200);
+  assert.equal((await authorize("https://evil.example/cb")).status, 400);
+  const claude = await (await register(["https://claude.ai/api/mcp/auth_callback"])).json();
+  const asClaude = await fetch(`${base}/authorize?` + new URLSearchParams({
+    response_type: "code", client_id: claude.client_id,
+    redirect_uri: "https://oauth-redirect.googleusercontent.com/r/x",
+    code_challenge: "c".repeat(43), code_challenge_method: "S256",
+  }));
+  assert.equal(asClaude.status, 400);
+});
+
 test("approve without the cookie nonce is rejected", async () => {
   const a = await startAuthorize();
   assert.equal((await approve(a.req, null)).status, 400);
@@ -175,11 +199,13 @@ test("full flow: login, tokens, MCP call uses the user's GitHub token, refresh r
   const flipped = t.access_token.slice(0, -2) + (t.access_token.endsWith("AA") ? "BB" : "AA");
   assert.equal((await mcpCall(flipped, { jsonrpc: "2.0", id: 3, method: "tools/list" })).status, 401);
 
-  // refresh rotates; the old refresh token is dead
+  // refresh renews the refresh token but the old one keeps working (a lost response or two sessions refreshing at once must not log you out)
   const rf = await tokenReq({ grant_type: "refresh_token", refresh_token: t.refresh_token, client_id: second.a.clientId });
   assert.equal(rf.status, 200);
   const t2 = await rf.json();
-  assert.equal((await tokenReq({ grant_type: "refresh_token", refresh_token: t.refresh_token, client_id: second.a.clientId })).status, 400);
+  assert.notEqual(t2.refresh_token, t.refresh_token);
+  assert.equal((await tokenReq({ grant_type: "refresh_token", refresh_token: t.refresh_token, client_id: second.a.clientId })).status, 200);
+  assert.equal((await tokenReq({ grant_type: "refresh_token", refresh_token: t2.refresh_token, client_id: second.a.clientId })).status, 200);
 
   // revoke kills the access token
   assert.equal((await mcpCall(t2.access_token, { jsonrpc: "2.0", id: 4, method: "tools/list" })).status, 200);
