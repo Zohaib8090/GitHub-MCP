@@ -36,10 +36,13 @@ if (AUTH_MODE === "oauth") {
     githubApi: GITHUB_API_URL,
     scopes: process.env.GITHUB_SCOPES || "repo workflow delete_repo admin:repo_hook admin:org gist notifications user project codespace write:packages delete:packages admin:public_key admin:gpg_key write:discussion",
     allowedUsers: list(process.env.ALLOWED_GITHUB_USERS),
-    allowedRedirectHosts: list(process.env.ALLOWED_REDIRECT_HOSTS || "claude.ai,claude.com"),
+    allowedRedirectHosts: list(process.env.ALLOWED_REDIRECT_HOSTS ||
+      "claude.ai,claude.com,oauth-redirect.googleusercontent.com,oauth-redirect-sandbox.googleusercontent.com,oauth-redirect-test.googleusercontent.com"),
     allowLocalhost: process.env.ALLOW_LOCALHOST_REDIRECTS === "true",
     accessTtl: Number(process.env.ACCESS_TOKEN_TTL || 3600),
     refreshTtl: Number(process.env.REFRESH_TOKEN_TTL || 30 * 24 * 3600),
+    // Gemini Connected Apps expects a stable refresh token (no rotation).
+    googleRefreshTtl: Number(process.env.GOOGLE_REFRESH_TOKEN_TTL || 365 * 24 * 3600),
   }, sealer, (e) => console.log(JSON.stringify({ t: new Date().toISOString(), ...e })));
 } else {
   if (!GITHUB_TOKEN) {
