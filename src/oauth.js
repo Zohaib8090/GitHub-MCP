@@ -62,7 +62,7 @@ export function createOAuth(cfg, sealer, log = () => {}) {
     try {
       const u = new URL(uri);
       if (u.hash) return false;
-      if (u.protocol === "https:") return allowedRedirectHosts.includes(u.hostname);
+      if (u.protocol === "https:") return allowedRedirectHosts.includes(u.hostname) || isGoogleRedirect(uri);
       if (u.protocol === "http:" && allowLocalhost) return ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
       return false;
     } catch { return false; }
