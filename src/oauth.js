@@ -3,11 +3,12 @@ import express from "express";
 import rateLimit from "express-rate-limit";
 
 /**
- * OAuth 2.1 authorization server for MCP clients (Claude), with GitHub as the identity provider.
+ * OAuth 2.1 authorization server for MCP clients (Claude and Gemini Apps), with GitHub as
+ * the identity provider.
  *
- *  Claude --(DCR, PKCE)--> this server --(GitHub OAuth App login)--> GitHub
+ *  MCP client --(DCR, PKCE)--> this server --(GitHub OAuth App login)--> GitHub
  *
- * - Dynamic client registration is restricted to allowed redirect hosts (claude.ai / claude.com).
+ * - Dynamic client registration is restricted to explicitly allowed redirect hosts.
  * - PKCE (S256) is mandatory. A consent page + cookie nonce stops drive-by authorization.
  * - Only GitHub logins listed in ALLOWED_GITHUB_USERS can finish a login.
  * - The user's GitHub token is never stored: it lives only inside AES-GCM sealed access/refresh tokens.
@@ -36,7 +37,7 @@ function parseCookies(req) {
 export function createOAuth(cfg, sealer, log = () => {}) {
   const {
     baseUrl, githubClientId, githubClientSecret, githubWeb, githubApi, scopes,
-    allowedUsers, allowedRedirectHosts, allowLocalhost, accessTtl, refreshTtl,
+    allowedUsers, allowedRedirectHosts, allowLocalhost, accessTtl, refreshTtl, googleRefreshTtl,
   } = cfg;
   const secure = baseUrl.startsWith("https://");
 
@@ -46,6 +47,16 @@ export function createOAuth(cfg, sealer, log = () => {}) {
     const now = Date.now() / 1000;
     for (const [k, v] of spent) if (v < now) spent.delete(k);
   }, 60_000).unref();
+
+  const isGoogleRedirect = (uri) => {
+    try {
+      return [
+        "oauth-redirect.googleusercontent.com",
+        "oauth-redirect-sandbox.googleusercontent.com",
+        "oauth-redirect-test.googleusercontent.com",
+      ].includes(new URL(uri).hostname);
+    } catch { return false; }
+  };
 
   const validRedirect = (uri) => {
     try {
@@ -62,11 +73,14 @@ export function createOAuth(cfg, sealer, log = () => {}) {
   const clearNonce = (res) =>
     res.append("Set-Cookie", `${COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure ? "; Secure" : ""}`);
 
-  const issue = (gh, sub, cid) => ({
+  const issue = (gh, sub, cid, redirectUri) => ({
     access_token: sealer.seal("access", { gh, sub, cid, jti: rid() }, accessTtl),
     token_type: "Bearer",
     expires_in: accessTtl,
-    refresh_token: sealer.seal("refresh", { gh, sub, cid, jti: rid() }, refreshTtl),
+    // Gemini Connected Apps requires refresh-token persistence rather than rotation.
+    refresh_token: sealer.seal("refresh", {
+      gh, sub, cid, ru: redirectUri, jti: rid(),
+    }, isGoogleRedirect(redirectUri) ? googleRefreshTtl : refreshTtl),
     scope: "github",
   });
 
@@ -123,7 +137,7 @@ export function createOAuth(cfg, sealer, log = () => {}) {
   r.get("/authorize", limiter, (req, res) => {
     const q = req.query;
     const client = sealer.unseal("client", s(q.client_id));
-    if (!client) return res.status(400).type("text").send("Unknown client. Remove and re-add the connector in Claude.");
+    if (!client) return res.status(400).type("text").send("Unknown client. Remove and re-add this MCP connection.");
     const ru = s(q.redirect_uri);
     if (!client.redirect_uris.includes(ru)) return res.status(400).type("text").send("redirect_uri is not registered for this client.");
     const back = (error, desc) => {
@@ -164,7 +178,7 @@ button.ok{background:#238636;border-color:#2ea043}</style></head><body><main>
     const a = sealer.unseal("authreq", s(req.body?.req));
     const nonce = parseCookies(req)[COOKIE];
     if (!a || !nonce || !safeEq(nonce, a.nonce)) {
-      return res.status(400).type("text").send("Session expired or invalid. Start again from Claude.");
+      return res.status(400).type("text").send("Session expired or invalid. Start the MCP connection again.");
     }
     const u = new URL(`${githubWeb}/login/oauth/authorize`);
     u.searchParams.set("client_id", githubClientId);
@@ -238,7 +252,7 @@ button.ok{background:#238636;border-color:#2ea043}</style></head><body><main>
       const challenge = b64url(crypto.createHash("sha256").update(verifier).digest());
       if (!verifier || !safeEq(challenge, c.cc)) return fail("invalid_grant", "PKCE verification failed");
       log({ event: "token_issued", user: c.sub });
-      return res.json(issue(c.gh, c.sub, c.cid));
+      return res.json(issue(c.gh, c.sub, c.cid, c.ru));
     }
 
     if (s(b.grant_type) === "refresh_token") {
@@ -253,9 +267,20 @@ button.ok{background:#238636;border-color:#2ea043}</style></head><body><main>
         });
         if (ur.status === 401) return fail("invalid_grant", "GitHub authorization was revoked");
       } catch { /* GitHub unreachable: do not lock the user out */ }
-      spent.set(t.jti, t.exp); // rotation: the old refresh token stops working
       log({ event: "token_refreshed", user: t.sub });
-      return res.json(issue(t.gh, t.sub, t.cid));
+      if (isGoogleRedirect(t.ru)) {
+        // Gemini Connected Apps requires the exact same refresh token on refresh.
+        // Do not rotate it; /revoke still invalidates it immediately.
+        return res.json({
+          access_token: sealer.seal("access", { gh: t.gh, sub: t.sub, cid: t.cid, jti: rid() }, accessTtl),
+          token_type: "Bearer",
+          expires_in: accessTtl,
+          refresh_token: s(b.refresh_token),
+          scope: "github",
+        });
+      }
+      spent.set(t.jti, t.exp); // Claude rotation: the old refresh token stops working
+      return res.json(issue(t.gh, t.sub, t.cid, t.ru));
     }
 
     return fail("unsupported_grant_type");
