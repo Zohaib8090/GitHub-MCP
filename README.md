@@ -40,6 +40,9 @@ Actions secrets, and a generic REST escape hatch (`gh_api`) that can call any en
      choose **+ Create new**, enter the same HTTPS MCP URL, and select **Dynamic Client Registration**
      in Authentication. Check the Tool Schemas and Event Log tabs.
    - If the sign-in dialog does not render, use the redirect authentication fallback where available.
+   - If you previously configured `ALLOWED_REDIRECT_HOSTS` manually on Render, add all three Google hosts:
+     `oauth-redirect.googleusercontent.com`, `oauth-redirect-sandbox.googleusercontent.com`, and
+     `oauth-redirect-test.googleusercontent.com`. New deployments include them by default.
 
    **Availability note:** Google's consumer custom-app connection currently has account and regional
    eligibility requirements. If Connected Apps or custom apps is missing from your Gemini account,
