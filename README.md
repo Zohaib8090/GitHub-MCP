@@ -120,6 +120,27 @@ Tools that need several API calls live in `src/tools/custom.js`.
 The default OAuth scopes are broad (`repo workflow delete_repo admin:repo_hook admin:org gist notifications user project codespace ...`).
 Narrow them with `GITHUB_SCOPES` if you do not need everything.
 
+## Staying awake on Render's free tier
+
+Render spins a free web service down after 15 minutes with no inbound traffic, and the next request then waits
+for a cold start. To avoid that, the server pings its own public `GET /healthz` every 4 minutes. The ping goes out
+to the internet and comes back in through Render's proxy, the same way a visitor's request does.
+
+- It turns on by itself on Render (`RENDER_EXTERNAL_URL` is set there) and stays off locally and in tests.
+- `KEEPALIVE_URL` sets another https URL to ping (for a custom domain or another host).
+- `KEEPALIVE_MINUTES` changes the interval (kept between 1 and 14), and `KEEPALIVE_MINUTES=0` turns it off.
+- `/healthz` needs no sign-in, returns only `ok` and does no work. Failed pings are logged as one JSON line.
+
+Two limits to know:
+
+- **Free instance hours.** Render gives each workspace 750 free instance hours a month, shared by every free
+  service in it. One service kept awake all month uses about 744 of them. Two always-awake free services run out
+  partway through the month, and Render then suspends all free services in the workspace until the next month.
+- **It can't wake a sleeping instance.** The timer only runs while the server runs. If Render restarts or spins
+  the instance down anyway, the first real request wakes it and the pings start again. Render's docs don't say
+  whether a service's request to its own URL counts as inbound traffic. If the instance still falls asleep, use an
+  outside pinger instead, such as a free uptime monitor or a scheduled GitHub Actions workflow hitting `/healthz`.
+
 ## Run locally
 
 ```bash

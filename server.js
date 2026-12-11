@@ -9,6 +9,7 @@ import { createOAuth } from "./src/oauth.js";
 import { GITHUB_TOKEN, GITHUB_API_URL, GITHUB_WEB_URL, ALLOWED_REPOS, FULL_CONTROL, READ_ONLY, ENABLE_DESTRUCTIVE,
   repoAllowed, assertRepo, assertWritable, assertDestructive, audit, gh, ok, wrap, R } from "./src/core.js";
 import { registerAllTools, activeToolsets, toolCount } from "./src/tools/index.js";
+import { keepAliveConfig, startKeepAlive } from "./src/keepalive.js";
 
 // ---------------------------------------------------------------- config
 // AUTH_MODE=oauth  (default when GITHUB_CLIENT_ID is set): sign in with GitHub, per-user encrypted tokens.
@@ -16,7 +17,6 @@ import { registerAllTools, activeToolsets, toolCount } from "./src/tools/index.j
 const AUTH_MODE = process.env.AUTH_MODE || (process.env.GITHUB_CLIENT_ID ? "oauth" : "static");
 const MCP_SECRET = process.env.MCP_SECRET; // static mode only: long random string, part of the URL
 const PORT = process.env.PORT || 3000;
-const SELF_URL = process.env.RENDER_EXTERNAL_URL; // set automatically on Render
 
 function die(msg) { console.error(msg); process.exit(1); }
 let oauth = null;
@@ -253,7 +253,8 @@ if (oauth) app.use(oauth.router); // /.well-known/*, /register, /authorize, /tok
 app.use("/mcp", express.json({ limit: "35mb" }));
 
 app.get("/", (_req, res) => res.send("ok"));
-app.get("/healthz", (_req, res) => res.send("ok"));
+// Health check for Render and the keep-alive ping: no auth, no data, no work.
+app.get("/healthz", (_req, res) => { res.set("Cache-Control", "no-store"); res.send("ok"); });
 
 const safeEq = (a, b) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 
@@ -294,20 +295,11 @@ app.delete("/mcp", notAllowed);
 
 app.listen(PORT, () => console.log(`github-mcp listening on :${PORT} (auth=${AUTH_MODE}, full_control=${FULL_CONTROL}, read_only=${READ_ONLY}, destructive=${ENABLE_DESTRUCTIVE})`));
 
-// keep the free Render instance awake
-// Keep-alive: Render's free tier sleeps after ~15 min without inbound traffic. Pinging our own public URL
-// (through Render's proxy, so it counts as inbound) every few minutes keeps the instance awake.
-// Set KEEPALIVE_MINUTES=0 to disable, or to another number to change the interval (default 4).
-const KEEPALIVE_MS = Number(process.env.KEEPALIVE_MINUTES ?? 4) * 60 * 1000;
-if (SELF_URL && KEEPALIVE_MS > 0) {
-  const ping = async () => {
-    try {
-      const r = await fetch(`${SELF_URL}/healthz`, { signal: AbortSignal.timeout(20000) });
-      if (!r.ok) console.log(JSON.stringify({ t: new Date().toISOString(), keepalive: "bad_status", status: r.status }));
-    } catch (e) {
-      console.log(JSON.stringify({ t: new Date().toISOString(), keepalive: "failed", error: String(e.message || e) }));
-    }
-  };
-  setInterval(ping, KEEPALIVE_MS).unref();
-  console.log(`keep-alive: pinging ${SELF_URL}/healthz every ${KEEPALIVE_MS / 60000} min`);
+// Keep the free Render instance awake by pinging our own public /healthz (see src/keepalive.js).
+// Off unless KEEPALIVE_URL or RENDER_EXTERNAL_URL is set. KEEPALIVE_MINUTES=0 turns it off (default 4).
+const keepAlive = keepAliveConfig();
+for (const n of keepAlive?.notes || []) console.log(n);
+if (keepAlive?.url) {
+  startKeepAlive(keepAlive);
+  console.log(`keep-alive: pinging ${keepAlive.url} every ${keepAlive.intervalMs / 60000} min`);
 }
