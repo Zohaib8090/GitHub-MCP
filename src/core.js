@@ -37,7 +37,9 @@ export function audit(action, detail) {
 }
 
 // ---------------------------------------------------------------- GitHub client
-export async function gh(method, path, { body, query, raw, headers } = {}) {
+// text: true returns the response body untouched as a string. Without it the body is parsed as JSON when it
+// can be, which would rewrite a JSON file that is being read as plain text.
+export async function gh(method, path, { body, query, raw, headers, text: asText } = {}) {
   const token = currentToken() || GITHUB_TOKEN;
   if (!token) throw new Error("Not authenticated with GitHub");
   const url = new URL(path.startsWith("http") ? path : `${GITHUB_API_URL}${path}`);
@@ -57,6 +59,7 @@ export async function gh(method, path, { body, query, raw, headers } = {}) {
   });
   if (raw) return res;
   const text = await res.text();
+  if (asText && res.ok) return text;
   let data; try { data = text ? JSON.parse(text) : null; } catch { data = text; }
   if (!res.ok) throw new Error(`GitHub ${res.status}: ${typeof data === "string" ? data : JSON.stringify(data)}`);
   return data;

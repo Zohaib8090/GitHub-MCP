@@ -88,7 +88,8 @@ export function makeHandler(spec) {
       body = {};
       for (const k of spec.body) if (args[k] !== undefined) body[k] = args[k];
     }
-    let data = await gh(method, path, { query, body, headers: opts.accept ? { Accept: opts.accept } : undefined });
+    // A custom Accept (raw file, diff ...) asks for text: hand it back exactly as GitHub sent it.
+    let data = await gh(method, path, { query, body, headers: opts.accept ? { Accept: opts.accept } : undefined, text: !!opts.accept });
     if (opts.listKey && data && !Array.isArray(data) && Array.isArray(data[opts.listKey])) {
       data = data.total_count !== undefined ? { total_count: data.total_count, items: data[opts.listKey] } : data[opts.listKey];
     }
