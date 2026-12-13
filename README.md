@@ -66,6 +66,16 @@ Access tokens last 1 hour. Claude refresh tokens last 30 days and are renewed on
 are stable (not rotated) for 365 days by default; set `GOOGLE_REFRESH_TOKEN_TTL` to change that fixed lifetime.
 Because this server is stateless, it does not extend the same refresh token's expiry on refresh; users must
 re-link after the configured lifetime. Revoke a token with `POST /revoke`.
+
+**GitHub tokens that expire.** A GitHub App, or an OAuth App with "Expiring user tokens" turned on, gives user
+tokens that last 8 hours plus a single-use refresh token. The server keeps GitHub's refresh token and expiry inside
+the sealed tokens. On each Claude refresh, if the GitHub token has under an hour left (or has expired), it is renewed
+with GitHub's refresh token, and the newest GitHub refresh token goes into the tokens handed back. The access token
+never lives longer than the GitHub token inside it. Only when GitHub rejects the refresh token itself does `/token`
+answer `invalid_grant` (the client must reconnect); if GitHub is down or slow it answers `503` and the grant survives.
+Renewals are remembered in memory so a retry, a lost response or an older Claude refresh token still finds the newest
+GitHub token; after a server restart that memory is gone, so a refresh with a stale token may need a reconnect.
+`GITHUB_HTTP_TIMEOUT_MS` (default 10000) bounds every call this server makes to GitHub during sign-in and refresh.
 To log everyone out at once, change `ENCRYPTION_KEY` or revoke the app at
 GitHub -> Settings -> Applications.
 
