@@ -11,7 +11,11 @@ import rateLimit from "express-rate-limit";
  * - Dynamic client registration is restricted to explicitly allowed redirect hosts.
  * - PKCE (S256) is mandatory. A consent page + cookie nonce stops drive-by authorization.
  * - Only GitHub logins listed in ALLOWED_GITHUB_USERS can finish a login.
- * - The user's GitHub token is never stored: it lives only inside AES-GCM sealed access/refresh tokens.
+ * - The user's GitHub token is never stored on disk: it lives only inside AES-GCM sealed access/refresh tokens.
+ * - GitHub user tokens can expire (8 hours for GitHub Apps and OAuth Apps with expiring tokens). The GitHub
+ *   refresh token and expiry are kept inside the sealed tokens, and every Claude refresh renews the GitHub
+ *   token when it has under an hour left (or is already expired). GitHub rotates its refresh tokens, so the
+ *   newest one is always handed back to the client and remembered in memory for a lost response or retry.
  * - Auth codes are single use, refresh tokens renew on use without burning the old one, /revoke is supported.
  */
 
@@ -19,17 +23,29 @@ const COOKIE = "mcp_oauth_nonce";
 const UA = "github-mcp";
 const s = (v) => (typeof v === "string" ? v : "");
 const rid = () => crypto.randomBytes(16).toString("base64url");
+const sha = (v) => crypto.createHash("sha256").update(String(v)).digest("base64url");
+const nowS = () => Math.floor(Date.now() / 1000);
+// Renew the GitHub token when it has less than this many seconds left.
+export const RENEW_WINDOW = 3600;
+// GitHub answers a refresh with HTTP 200 and { error } in the body. These mean the refresh token itself is dead.
+const REFRESH_REJECTED = new Set(["bad_refresh_token", "invalid_grant"]);
+class GithubRejected extends Error {}
+class GithubUnavailable extends Error {}
+// Express 4 ignores rejected promises from async handlers; forward them to the error handler instead.
+const asyncH = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const b64url = (buf) => Buffer.from(buf).toString("base64url");
 const esc = (v) => String(v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const safeEq = (a, b) => {
   const x = Buffer.from(String(a)), y = Buffer.from(String(b));
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 };
-function parseCookies(req) {
+// A malformed percent-escape (for example "%E0%A4%A") must not throw: keep the raw value instead.
+const safeDecode = (v) => { try { return decodeURIComponent(v); } catch { return v; } };
+export function parseCookies(req) {
   const out = {};
-  for (const part of (req.headers.cookie || "").split(";")) {
+  for (const part of String(req.headers.cookie || "").split(";")) {
     const i = part.indexOf("=");
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i > 0) out[part.slice(0, i).trim()] = safeDecode(part.slice(i + 1).trim());
   }
   return out;
 }
@@ -38,14 +54,20 @@ export function createOAuth(cfg, sealer, log = () => {}) {
   const {
     baseUrl, githubClientId, githubClientSecret, githubWeb, githubApi, scopes,
     allowedUsers, allowedRedirectHosts, allowLocalhost, accessTtl, refreshTtl, googleRefreshTtl,
+    githubTimeoutMs = 10_000, rateLimitPerMinute = 60,
   } = cfg;
   const secure = baseUrl.startsWith("https://");
 
   // jti -> exp. Holds spent auth codes and revoked tokens (in memory only).
   const spent = new Map();
+  // sha(consumed GitHub refresh token) -> the tokens GitHub gave in exchange, so a retry or an older Claude
+  // refresh token still resolves to the newest GitHub token. In memory only: lost on restart.
+  const renewed = new Map();
+  const inflight = new Map(); // sha(GitHub refresh token) -> Promise of an in-progress renewal
   setInterval(() => {
     const now = Date.now() / 1000;
     for (const [k, v] of spent) if (v < now) spent.delete(k);
+    for (const [k, v] of renewed) if (v.until < now) renewed.delete(k);
   }, 60_000).unref();
 
   const isGoogleRedirect = (uri) => {
@@ -79,19 +101,90 @@ export function createOAuth(cfg, sealer, log = () => {}) {
   const clearNonce = (res) =>
     res.append("Set-Cookie", `${COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure ? "; Secure" : ""}`);
 
-  const issue = (gh, sub, cid, redirectUri) => ({
-    access_token: sealer.seal("access", { gh, sub, cid, jti: rid() }, accessTtl),
-    token_type: "Bearer",
-    expires_in: accessTtl,
-    // Gemini Connected Apps requires refresh-token persistence rather than rotation.
-    refresh_token: sealer.seal("refresh", {
-      gh, sub, cid, ru: redirectUri, jti: rid(),
-    }, isGoogleRedirect(redirectUri) ? googleRefreshTtl : refreshTtl),
-    scope: "github",
-  });
+  // g = { gh, ghr?, ghExp? }: the GitHub access token, its refresh token and its expiry (epoch seconds).
+  // The access token never outlives the GitHub token inside it.
+  const accessTtlFor = (g) => Math.max(1, Math.min(accessTtl, g.ghExp ? g.ghExp - nowS() : Infinity));
+  const sealAccess = (g, sub, cid) => {
+    const ttl = accessTtlFor(g);
+    return { token: sealer.seal("access", { gh: g.gh, ghExp: g.ghExp, sub, cid, jti: rid() }, ttl), ttl };
+  };
+  const issue = (g, sub, cid, redirectUri) => {
+    const a = sealAccess(g, sub, cid);
+    return {
+      access_token: a.token,
+      token_type: "Bearer",
+      expires_in: a.ttl,
+      // Gemini Connected Apps requires refresh-token persistence rather than rotation.
+      refresh_token: sealer.seal("refresh", {
+        gh: g.gh, ghr: g.ghr, ghExp: g.ghExp, sub, cid, ru: redirectUri, jti: rid(),
+      }, isGoogleRedirect(redirectUri) ? googleRefreshTtl : refreshTtl),
+      scope: "github",
+    };
+  };
+
+  // Follow the renewal chain (old GitHub refresh token -> its replacement) to the newest tokens we know.
+  const latest = (g) => {
+    let cur = g;
+    for (let i = 0; i < 100 && cur.ghr; i++) {
+      const next = renewed.get(sha(cur.ghr));
+      if (!next) break;
+      cur = next;
+    }
+    return cur;
+  };
+
+  // Exchange GitHub's refresh token for a new access token. GitHub refresh tokens are single use, so
+  // concurrent callers share one request and the result is remembered under the token it consumed.
+  function renewGithub(g) {
+    const key = sha(g.ghr);
+    if (inflight.has(key)) return inflight.get(key);
+    const p = (async () => {
+      let res, body;
+      try {
+        res = await fetch(`${githubWeb}/login/oauth/access_token`, {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json", "User-Agent": UA },
+          body: JSON.stringify({
+            client_id: githubClientId, client_secret: githubClientSecret,
+            grant_type: "refresh_token", refresh_token: g.ghr,
+          }),
+          signal: AbortSignal.timeout(githubTimeoutMs),
+        });
+        body = await res.json().catch(() => null);
+      } catch (e) {
+        throw new GithubUnavailable(`GitHub token endpoint unreachable: ${e?.name || "error"}`);
+      }
+      if (body?.error) {
+        if (REFRESH_REJECTED.has(body.error)) throw new GithubRejected(body.error);
+        throw new GithubUnavailable(`GitHub refused the renewal: ${body.error}`);
+      }
+      if (!res.ok || !body?.access_token) throw new GithubUnavailable(`GitHub token endpoint returned ${res.status}`);
+      const next = {
+        gh: body.access_token,
+        ghr: body.refresh_token || undefined,
+        ghExp: body.expires_in ? nowS() + Number(body.expires_in) : undefined,
+        until: nowS() + (Number(body.refresh_token_expires_in) || 15_897_600),
+      };
+      renewed.set(key, next);
+      return next;
+    })().finally(() => inflight.delete(key));
+    inflight.set(key, p);
+    return p;
+  }
+
+  // Bounded GET /user used to see whether GitHub still honours a token. Resolves to the HTTP status, 0 if unreachable.
+  const probeGithub = async (token) => {
+    try {
+      const ur = await fetch(`${githubApi}/user`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": UA },
+        signal: AbortSignal.timeout(githubTimeoutMs),
+      });
+      return ur.status;
+    } catch { return 0; }
+  };
 
   const r = express.Router();
-  const limiter = rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: true, legacyHeaders: false });
+  const limiter = rateLimit({ windowMs: 60_000, limit: rateLimitPerMinute, standardHeaders: true, legacyHeaders: false });
   const form = express.urlencoded({ extended: false, limit: "20kb" });
   const json = express.json({ limit: "20kb" });
   const noStore = (res) => { res.set("Cache-Control", "no-store"); res.set("Pragma", "no-cache"); };
@@ -216,7 +309,7 @@ button.ok{background:#238636;border-color:#2ea043}</style></head><body><main>
   });
 
   // ------------------------------------------------------------ GitHub callback
-  r.get("/github/callback", limiter, async (req, res) => {
+  r.get("/github/callback", limiter, asyncH(async (req, res) => {
     const a = sealer.unseal("ghstate", s(req.query.state));
     const nonce = parseCookies(req)[COOKIE];
     if (!a || !nonce || !safeEq(nonce, a.nonce)) {
@@ -249,23 +342,29 @@ button.ok{background:#238636;border-color:#2ea043}</style></head><body><main>
         log({ event: "login_denied", user: user.login });
         return res.status(403).type("text").send("This GitHub account is not allowed to use this server.");
       }
+      // Expiring user tokens (GitHub Apps, or OAuth Apps with the option on) come with a refresh token and expires_in.
       const code = sealer.seal("code", {
         cid: a.cid, ru: a.ru, cc: a.cc, gh: t.access_token, sub: user.login, jti: rid(),
+        ghr: t.refresh_token || undefined,
+        ghExp: t.expires_in ? nowS() + Number(t.expires_in) : undefined,
       }, 300);
-      log({ event: "login_ok", user: user.login, scopes: t.scope });
+      log({ event: "login_ok", user: user.login, scopes: t.scope, gh_expires_in: t.expires_in ?? null, gh_refresh_token: !!t.refresh_token });
       back.searchParams.set("code", code);
       res.redirect(302, back.toString());
     } catch (e) {
       log({ event: "login_error", error: String(e.message || e) });
       res.status(502).type("text").send("GitHub sign-in failed.");
     }
-  });
+  }));
 
   // ------------------------------------------------------------ token endpoint
-  r.post("/token", limiter, form, json, async (req, res) => {
+  r.post("/token", limiter, form, json, asyncH(async (req, res) => {
     noStore(res);
     const b = req.body || {};
-    const fail = (error, error_description) => res.status(400).json({ error, error_description });
+    const fail = (error, error_description) => {
+      log({ event: "token_rejected", grant: s(b.grant_type), error, reason: error_description });
+      return res.status(400).json({ error, error_description });
+    };
 
     if (s(b.grant_type) === "authorization_code") {
       const c = sealer.unseal("code", s(b.code));
@@ -277,8 +376,8 @@ button.ok{background:#238636;border-color:#2ea043}</style></head><body><main>
       const verifier = s(b.code_verifier);
       const challenge = b64url(crypto.createHash("sha256").update(verifier).digest());
       if (!verifier || !safeEq(challenge, c.cc)) return fail("invalid_grant", "PKCE verification failed");
-      log({ event: "token_issued", user: c.sub });
-      return res.json(issue(c.gh, c.sub, c.cid, c.ru));
+      log({ event: "token_issued", user: c.sub, gh_expires_in: c.ghExp ? c.ghExp - nowS() : null });
+      return res.json(issue({ gh: c.gh, ghr: c.ghr, ghExp: c.ghExp }, c.sub, c.cid, c.ru));
     }
 
     if (s(b.grant_type) === "refresh_token") {
@@ -286,32 +385,59 @@ button.ok{background:#238636;border-color:#2ea043}</style></head><body><main>
       if (!t) return fail("invalid_grant", "refresh token is invalid or expired");
       if (spent.has(t.jti)) { log({ event: "refresh_revoked", user: t.sub }); return fail("invalid_grant", "refresh token was revoked"); }
       if (s(b.client_id) && s(b.client_id) !== t.cid) return fail("invalid_grant", "client mismatch");
-      // If the grant was revoked on GitHub, stop here.
+      // Make sure the GitHub token inside the new tokens works. Start from the newest token we know of: GitHub
+      // refresh tokens are single use, so an older one may already have been exchanged.
+      let cur = latest({ gh: t.gh, ghr: t.ghr, ghExp: t.ghExp });
+      let renewedNow = false;
       try {
-        const ur = await fetch(`${githubApi}/user`, {
-          headers: { Authorization: `Bearer ${t.gh}`, Accept: "application/vnd.github+json", "User-Agent": UA },
+        const expiring = !!(cur.ghr && cur.ghExp);
+        const left = cur.ghExp ? cur.ghExp - nowS() : Infinity;
+        if (expiring && left < RENEW_WINDOW) {
+          try { cur = await renewGithub(cur); renewedNow = true; }
+          catch (e) {
+            // A transient failure is survivable while the current token still works.
+            if (e instanceof GithubRejected || left <= 60) throw e;
+            log({ event: "github_renew_deferred", user: t.sub, reason: e.message, left });
+          }
+        } else if ((await probeGithub(cur.gh)) === 401) {
+          // GitHub no longer accepts the token (revoked, or expired early): renew if we can, else the grant is gone.
+          if (!expiring) throw new GithubRejected("GitHub authorization was revoked");
+          cur = await renewGithub(cur);
+          renewedNow = true;
+        }
+      } catch (e) {
+        if (e instanceof GithubRejected) {
+          log({ event: "github_refresh_rejected", user: t.sub, reason: e.message });
+          return fail("invalid_grant", "GitHub rejected the refresh token. Reconnect the connector.");
+        }
+        // GitHub is down, slow or misbehaving: not the user's fault, so do not discard their grant.
+        log({ event: "github_unavailable", user: t.sub, reason: e.message });
+        return res.status(503).set("Retry-After", "5").json({
+          error: "temporarily_unavailable", error_description: "GitHub could not be reached to renew the token. Try again shortly.",
         });
-        if (ur.status === 401) return fail("invalid_grant", "GitHub authorization was revoked");
-      } catch { /* GitHub unreachable: do not lock the user out */ }
-      log({ event: "token_refreshed", user: t.sub });
+      }
+      log({ event: "token_refreshed", user: t.sub, gh_renewed: renewedNow, gh_expires_in: cur.ghExp ? cur.ghExp - nowS() : null });
       if (isGoogleRedirect(t.ru)) {
         // Gemini Connected Apps requires the exact same refresh token on refresh.
-        // Do not rotate it; /revoke still invalidates it immediately.
+        // Do not rotate it; /revoke still invalidates it immediately. The newest GitHub token is found through
+        // the in-memory renewal chain, so this works until the server restarts.
+        const a = sealAccess(cur, t.sub, t.cid);
         return res.json({
-          access_token: sealer.seal("access", { gh: t.gh, sub: t.sub, cid: t.cid, jti: rid() }, accessTtl),
+          access_token: a.token,
           token_type: "Bearer",
-          expires_in: accessTtl,
+          expires_in: a.ttl,
           refresh_token: s(b.refresh_token),
           scope: "github",
         });
       }
       // Renew the refresh token (fresh 30 days) but do NOT burn the old one. A lost response or two sessions
-      // refreshing at once then cannot log you out. /revoke still kills the token.
-      return res.json(issue(t.gh, t.sub, t.cid, t.ru));
+      // refreshing at once then cannot log you out. /revoke still kills the token. The new refresh token carries
+      // the newest GitHub refresh token.
+      return res.json(issue(cur, t.sub, t.cid, t.ru));
     }
 
     return fail("unsupported_grant_type");
-  });
+  }));
 
   // ------------------------------------------------------------ revocation (RFC 7009)
   r.post("/revoke", limiter, form, json, (req, res) => {
@@ -328,6 +454,7 @@ button.ok{background:#238636;border-color:#2ea043}</style></head><body><main>
     if (!m) return null;
     const p = sealer.unseal("access", m[1]);
     if (!p || spent.has(p.jti)) return null;
+    if (p.ghExp && p.ghExp <= nowS()) return null; // the GitHub token inside has expired: make the client refresh
     return { token: p.gh, sub: p.sub };
   }
 
