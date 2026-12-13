@@ -10,6 +10,7 @@ import { GITHUB_TOKEN, GITHUB_API_URL, GITHUB_WEB_URL, ALLOWED_REPOS, FULL_CONTR
   repoAllowed, assertRepo, assertWritable, assertDestructive, audit, gh, ok, wrap, R } from "./src/core.js";
 import { registerAllTools, activeToolsets, toolCount } from "./src/tools/index.js";
 import { keepAliveConfig, startKeepAlive } from "./src/keepalive.js";
+import { fetchPublic } from "./src/safe-fetch.js";
 
 // ---------------------------------------------------------------- config
 // AUTH_MODE=oauth  (default when GITHUB_CLIENT_ID is set): sign in with GitHub, per-user encrypted tokens.
@@ -39,6 +40,9 @@ if (AUTH_MODE === "oauth") {
     allowedRedirectHosts: list(process.env.ALLOWED_REDIRECT_HOSTS ||
       "claude.ai,claude.com,oauth-redirect.googleusercontent.com,oauth-redirect-sandbox.googleusercontent.com,oauth-redirect-test.googleusercontent.com"),
     allowLocalhost: process.env.ALLOW_LOCALHOST_REDIRECTS === "true",
+    // Upper bound for each call this server makes to GitHub during sign-in and token refresh.
+    githubTimeoutMs: Number(process.env.GITHUB_HTTP_TIMEOUT_MS || 10_000),
+    rateLimitPerMinute: Number(process.env.OAUTH_RATE_LIMIT_PER_MINUTE || 60),
     accessTtl: Number(process.env.ACCESS_TOKEN_TTL || 3600),
     refreshTtl: Number(process.env.REFRESH_TOKEN_TTL || 30 * 24 * 3600),
     // Gemini Connected Apps expects a stable refresh token (no rotation).
@@ -164,14 +168,19 @@ function buildServer() {
     }));
 
   s.tool("gh_upload_release_asset", "Upload a file to a release. Provide content_base64 OR source_url (https). Max 25 MB through this connector.",
-    { ...R, release_id: z.number(), filename: z.string(), content_base64: z.string().optional(), source_url: z.string().url().optional(), content_type: z.string().default("application/octet-stream") },
+    { ...R, release_id: z.number(), filename: z.string(), content_base64: z.string().optional(), source_url: z.string().url().optional().describe("https URL of a public file"), content_type: z.string().default("application/octet-stream") },
     wrap(async ({ owner, repo, release_id, filename, content_base64, source_url, content_type }) => {
       assertRepo(owner, repo); assertWritable(); audit("upload_asset", { owner, repo, release_id, filename });
+      const MAX_ASSET = 25 * 1024 * 1024;
       let buf;
-      if (content_base64) buf = Buffer.from(content_base64, "base64");
-      else if (source_url) buf = Buffer.from(await (await fetch(source_url)).arrayBuffer());
-      else throw new Error("Provide content_base64 or source_url");
-      if (buf.length > 25 * 1024 * 1024) throw new Error("File too large for this connector (25 MB)");
+      if (content_base64) {
+        if (content_base64.length > Math.ceil(MAX_ASSET / 3) * 4 + 8) throw new Error("File too large for this connector (25 MB)");
+        buf = Buffer.from(content_base64, "base64");
+      } else if (source_url) {
+        // https only, public addresses only, 25 MB cap enforced while downloading (see src/safe-fetch.js).
+        buf = await fetchPublic(source_url, { maxBytes: MAX_ASSET });
+      } else throw new Error("Provide content_base64 or source_url");
+      if (buf.length > MAX_ASSET) throw new Error("File too large for this connector (25 MB)");
       const a = await gh("POST", `https://uploads.github.com/repos/${owner}/${repo}/releases/${release_id}/assets`, { query: { name: filename }, body: buf, headers: { "Content-Type": content_type } });
       return { name: a.name, size: a.size, url: a.browser_download_url };
     }));
@@ -250,7 +259,9 @@ app.set("trust proxy", 1); // Render terminates TLS in front of us
 app.disable("x-powered-by");
 app.use((_req, res, next) => { res.set("X-Content-Type-Options", "nosniff"); next(); });
 if (oauth) app.use(oauth.router); // /.well-known/*, /register, /authorize, /token, /revoke, /github/callback
-app.use("/mcp", express.json({ limit: "35mb" }));
+// Bodies up to ~35 MB are allowed (25 MB uploads arrive base64 encoded). They are parsed only AFTER the caller
+// is authenticated, so an anonymous request can never make the server buffer and parse a big body.
+const parseMcpBody = express.json({ limit: "35mb" });
 
 app.get("/", (_req, res) => res.send("ok"));
 // Health check for Render and the keep-alive ping: no auth, no data, no work.
@@ -263,8 +274,14 @@ function authenticate(req, res) {
   if (AUTH_MODE === "oauth") {
     const ctx = oauth.authenticate(req);
     if (ctx) return ctx;
-    res.set("WWW-Authenticate", `Bearer resource_metadata="${oauth.baseUrl}/.well-known/oauth-protected-resource"`);
-    res.status(401).json({ error: "unauthorized" });
+    const meta = `resource_metadata="${oauth.baseUrl}/.well-known/oauth-protected-resource"`;
+    // RFC 6750: say error="invalid_token" when a token was sent but is bad or expired, so clients refresh it.
+    // With no credentials at all, the challenge carries no error code.
+    const sentToken = /^Bearer\s+\S/i.test(req.headers.authorization || "");
+    res.set("WWW-Authenticate", sentToken
+      ? `Bearer error="invalid_token", error_description="The access token is invalid or expired", ${meta}`
+      : `Bearer ${meta}`);
+    res.status(401).json({ error: sentToken ? "invalid_token" : "unauthorized" });
     return null;
   }
   const bearer = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
@@ -273,9 +290,16 @@ function authenticate(req, res) {
   return { token: GITHUB_TOKEN, sub: "static" };
 }
 
-async function handleMcp(req, res) {
+// Runs before the body parser; the context is handed to handleMcp through res.locals.
+const requireAuth = (req, res, next) => {
   const ctx = authenticate(req, res);
   if (!ctx) return;
+  res.locals.ctx = ctx;
+  next();
+};
+
+async function handleMcp(req, res) {
+  const ctx = res.locals.ctx;
   const server = buildServer();
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   res.on("close", () => { transport.close(); server.close(); });
@@ -288,10 +312,24 @@ const notAllowed = (req, res) => {
   if (!authenticate(req, res)) return;
   res.status(405).json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed" }, id: null });
 };
-if (AUTH_MODE === "static") { app.post("/mcp/:secret", handleMcp); app.get("/mcp/:secret", notAllowed); app.delete("/mcp/:secret", notAllowed); }
-app.post("/mcp", handleMcp);
+// Express 4 does not catch rejected promises, so async handlers are wrapped to forward errors.
+const safe = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+if (AUTH_MODE === "static") { app.post("/mcp/:secret", requireAuth, parseMcpBody, safe(handleMcp)); app.get("/mcp/:secret", notAllowed); app.delete("/mcp/:secret", notAllowed); }
+app.post("/mcp", requireAuth, parseMcpBody, safe(handleMcp));
 app.get("/mcp", notAllowed);
 app.delete("/mcp", notAllowed);
+
+// Last resort for errors nobody handled (a bad body, a bug in a handler): answer cleanly, never crash the process.
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = Number(err?.status || err?.statusCode);
+  const code = status >= 400 && status < 600 ? status : 500;
+  console.error(JSON.stringify({ t: new Date().toISOString(), event: "http_error", status: code, path: req.path, error: String(err?.message || err).slice(0, 300) }));
+  res.status(code).json(req.path.startsWith("/mcp")
+    ? { jsonrpc: "2.0", error: { code: code < 500 ? -32700 : -32603, message: code < 500 ? "Bad request" : "Internal error" }, id: null }
+    : { error: code < 500 ? "invalid_request" : "server_error" });
+});
+process.on("unhandledRejection", (e) => console.error(JSON.stringify({ t: new Date().toISOString(), event: "unhandled_rejection", error: String(e?.message || e).slice(0, 300) })));
 
 app.listen(PORT, () => console.log(`github-mcp listening on :${PORT} (auth=${AUTH_MODE}, full_control=${FULL_CONTROL}, read_only=${READ_ONLY}, destructive=${ENABLE_DESTRUCTIVE})`));
 
