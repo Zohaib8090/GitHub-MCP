@@ -401,13 +401,13 @@ button.ok{background:#238636;border-color:#2ea043}</style></head><body><main>
           }
         } else if ((await probeGithub(cur.gh)) === 401) {
           // GitHub no longer accepts the token (revoked, or expired early): renew if we can, else the grant is gone.
-          if (!expiring) throw new GithubRejected("GitHub authorization was revoked");
+          if (!expiring) throw new GithubRejected(cur.ghr ? "GitHub authorization was revoked" : "no GitHub refresh token in this connection (made before renewal existed, or GitHub issues non-expiring tokens) and GitHub no longer accepts its token");
           cur = await renewGithub(cur);
           renewedNow = true;
         }
       } catch (e) {
         if (e instanceof GithubRejected) {
-          log({ event: "github_refresh_rejected", user: t.sub, reason: e.message });
+          log({ event: "github_refresh_rejected", user: t.sub, reason: e.message, has_refresh_token: !!cur.ghr, gh_expired: !!(cur.ghExp && cur.ghExp <= nowS()) });
           return fail("invalid_grant", "GitHub rejected the refresh token. Reconnect the connector.");
         }
         // GitHub is down, slow or misbehaving: not the user's fault, so do not discard their grant.
