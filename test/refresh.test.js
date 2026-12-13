@@ -285,6 +285,9 @@ test("non-expiring GitHub tokens: refresh works without renewal, and a revoked g
   const gone = await refresh(clientId, tokens.refresh_token);
   assert.equal(gone.status, 400);
   assert.equal((await gone.json()).error, "invalid_grant");
+  const why = logs.filter((l) => l.event === "github_refresh_rejected").at(-1);
+  assert.equal(why.has_refresh_token, false, "the log says this connection has no GitHub refresh token");
+  assert.match(why.reason, /no GitHub refresh token/);
 });
 
 // ---------------------------------------------------------------- Gemini (stable refresh token)
