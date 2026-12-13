@@ -41,6 +41,7 @@ before(async () => {
       const out = typeof r === "function" ? r(rec) : r;
       const status = out?.status ?? 200;
       res.statusCode = status;
+      if (out && "raw" in out) { res.setHeader("Content-Type", out.type || "application/json"); return res.end(out.raw); }
       if (out && "text" in out) { res.setHeader("Content-Type", "text/plain"); return res.end(out.text); }
       res.setHeader("Content-Type", "application/json");
       res.end(status === 204 ? "" : JSON.stringify(out && "json" in out ? out.json : out ?? {}));
@@ -350,4 +351,79 @@ test("guard mode: allowlist, confirmations, no writes outside allowed repos, no 
   routes = { "GET /user": { login: "o" } };
   r = await call(guard, "gh_create_repo", { name: "nope" });
   assert.ok(r.isError && /ALLOWED_REPOS/.test(r.text) && !r.calls.some((c) => c.method === "POST"));
+});
+
+// ---------------------------------------------------------------- fixes: raw text, file modes, release assets, auth before body
+test("gh_get_file returns a large JSON file exactly as stored (no re-serialising)", async () => {
+  const original = '{"a":   1,\n  "big": 12345678901234567890,\n  "list": [1,2,\n 3]}\n';
+  routes = { "GET /repos/o/r/contents/big.json": (c) => (c.accept.includes("raw")
+    ? { raw: original, type: "application/vnd.github.raw+json; charset=utf-8" }
+    : { path: "big.json", sha: "s", size: 2_000_000, encoding: "none", content: "" }) };
+  const r = await call(full, "gh_get_file", { owner: "o", repo: "r", path: "big.json" });
+  assert.ok(!r.isError, r.text);
+  assert.equal(r.json.content, original);
+});
+
+test("raw-text tools hand back JSON-looking text untouched (README, PR diff, commit sha)", async () => {
+  routes = { "GET /repos/o/r/readme": { raw: '{"x":   1}', type: "application/json" } };
+  assert.equal((await call(full, "gh_get_readme", { owner: "o", repo: "r" })).text, '{"x":   1}');
+  routes = { "GET /repos/o/r/pulls/9": { raw: "123", type: "application/json" } };
+  assert.equal((await call(full, "gh_get_pr_diff", { owner: "o", repo: "r", pull_number: 9 })).text, "123");
+});
+
+test("gh_push_files keeps existing file modes (executables stay executable) and supports an explicit mode", async () => {
+  let n = 0;
+  routes = {
+    "GET /repos/o/r": { default_branch: "main", size: 10 },
+    "GET /repos/o/r/git/ref/heads/main": { object: { sha: "c1" } },
+    "GET /repos/o/r/git/commits/c1": { tree: { sha: "t1" } },
+    "GET /repos/o/r/git/trees/t1": { tree: [{ path: "run.sh", mode: "100755", type: "blob" }, { path: "a.txt", mode: "100644", type: "blob" }, { path: "link", mode: "120000", type: "blob" }, { path: "sub", mode: "160000", type: "commit" }] },
+    "GET /repos/o/r/git/trees/main%3Ascripts": { tree: [{ path: "deploy.sh", mode: "100755", type: "blob" }] },
+    "GET /repos/o/r/git/trees/main%3Anewdir": { status: 404, json: { message: "Not Found" } },
+    "POST /repos/o/r/git/blobs": () => ({ sha: `b${++n}` }),
+    "POST /repos/o/r/git/trees": { sha: "t2" }, "POST /repos/o/r/git/commits": { sha: "c2", html_url: "u" },
+    "PATCH /repos/o/r/git/refs/heads/main": { object: { sha: "c2" } },
+  };
+  const r = await call(full, "gh_push_files", { owner: "o", repo: "r", message: "m", files: [
+    { path: "run.sh", content: "#!/bin/sh\n" }, { path: "a.txt", content: "A" }, { path: "link", content: "a.txt" },
+    { path: "scripts/deploy.sh", content: "x" }, { path: "new.txt", content: "N" }, { path: "newdir/x", content: "X" },
+    { path: "scripts/fresh.sh", content: "y", mode: "100755" }, { path: "gone.txt", delete: true },
+  ] });
+  assert.ok(!r.isError, r.text);
+  const modes = Object.fromEntries(r.calls.find((c) => c.path.endsWith("/git/trees") && c.method === "POST").body.tree.map((t) => [t.path, t.mode]));
+  assert.deepEqual(modes, { "run.sh": "100755", "a.txt": "100644", link: "120000", "scripts/deploy.sh": "100755", "new.txt": "100644", "newdir/x": "100644", "scripts/fresh.sh": "100755", "gone.txt": "100644" });
+
+  // a submodule path cannot be overwritten with a file
+  const bad = await call(full, "gh_push_files", { owner: "o", repo: "r", message: "m", files: [{ path: "sub", content: "x" }] });
+  assert.ok(bad.isError && /submodule/.test(bad.text));
+
+  // only deletes, or an explicit mode on every file, need no tree lookups
+  const del = await call(full, "gh_push_files", { owner: "o", repo: "r", message: "m", files: [{ path: "gone.txt", delete: true }, { path: "q.sh", content: "1", mode: "100755" }] });
+  assert.ok(!del.isError, del.text);
+  assert.equal(del.calls.filter((c) => c.method === "GET" && c.path.includes("/git/trees/")).length, 0);
+});
+
+test("gh_upload_release_asset refuses non-https, private and credentialed source URLs, and oversize base64", async () => {
+  routes = {};
+  const base = { owner: "o", repo: "r", release_id: 1, filename: "f.bin" };
+  for (const [url, why] of [
+    ["http://example.com/f.bin", /https/],
+    ["https://127.0.0.1/f.bin", /blocked/], ["https://localhost/f.bin", /blocked/], ["https://[::1]/f.bin", /blocked/],
+    ["https://169.254.169.254/latest/meta-data/", /blocked/], ["https://10.0.0.5/f.bin", /blocked/], ["https://192.168.1.1/f.bin", /blocked/],
+    ["https://user:pw@example.com/f.bin", /credentials/], ["https://metadata.internal/f.bin", /blocked/],
+  ]) {
+    const r = await call(full, "gh_upload_release_asset", { ...base, source_url: url });
+    assert.ok(r.isError && why.test(r.text), `${url} -> ${r.text}`);
+    assert.equal(r.calls.length, 0, "nothing is sent to GitHub");
+  }
+  const big = await call(full, "gh_upload_release_asset", { ...base, content_base64: "A".repeat(35_000_000) });
+  assert.ok(big.isError && /too large/i.test(big.text));
+});
+
+test("static mode: /mcp/<secret> is authenticated before the body is parsed", async () => {
+  const r = await fetch(`${full.base}/mcp/wrong-secret-wrong-secret-wrong`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{not json" });
+  assert.equal(r.status, 401);
+  const ok1 = await fetch(`${full.base}/mcp/${SECRET}`, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" }, body: "{not json" });
+  assert.equal(ok1.status, 400);
+  assert.equal((await fetch(`${full.base}/healthz`)).status, 200);
 });
