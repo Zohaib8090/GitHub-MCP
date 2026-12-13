@@ -19,7 +19,22 @@ const guardedGlobalWrite = (name, detail) => {
 async function defaultBranch(a) { return (await gh("GET", RP(a))).default_branch; }
 async function resolveSha(a, ref) {
   if (/^[0-9a-f]{40}$/i.test(ref)) return ref;
-  return (await gh("GET", `${RP(a)}/commits/${enc(ref)}`, { headers: { Accept: "application/vnd.github.sha" } }));
+  return String(await gh("GET", `${RP(a)}/commits/${enc(ref)}`, { headers: { Accept: "application/vnd.github.sha" }, text: true })).trim();
+}
+
+// Existing tree entries (mode and type) for the given paths, so rewriting a file keeps its mode (100644 file,
+// 100755 executable, 120000 symlink). One tree request per directory; a missing directory means the files are new.
+async function existingEntries(a, branch, rootTree, paths) {
+  const dirOf = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+  const dirs = [...new Set(paths.map(dirOf))];
+  const found = new Map();
+  await Promise.all(dirs.map(async (dir) => {
+    let t;
+    try { t = await gh("GET", `${RP(a)}/git/trees/${dir ? enc(`${branch}:${dir}`) : enc(rootTree)}`); }
+    catch (e) { if (status(e) === 404) return; throw e; }
+    for (const e of t?.tree || []) found.set(dir ? `${dir}/${e.path}` : e.path, e);
+  }));
+  return found;
 }
 async function graphql(query, variables) {
   const d = await gh("POST", "/graphql", { body: { query, variables } });
@@ -111,7 +126,7 @@ export default [
       if (Array.isArray(d)) return d.map((x) => ({ name: x.name, type: x.type, size: x.size, path: x.path }));
       let text;
       if (d.encoding === "base64" && d.content) text = Buffer.from(d.content, "base64").toString("utf8");
-      else text = await gh("GET", `${RP(a)}/contents/${enc(a.path)}`, { query: { ref: a.ref }, headers: { Accept: "application/vnd.github.raw+json" } });
+      else text = await gh("GET", `${RP(a)}/contents/${enc(a.path)}`, { query: { ref: a.ref }, headers: { Accept: "application/vnd.github.raw+json" }, text: true });
       if (typeof text !== "string") text = JSON.stringify(text);
       return { path: d.path, sha: d.sha, size: d.size, content: cut(text, a.max_chars, a.offset) };
     } },
@@ -145,7 +160,8 @@ export default [
   { toolset: "git", name: "gh_push_files",
     description: "Commit MANY files (adds, edits, deletes) in a single commit. Creates the branch if missing (from base or the default branch) and works on empty repos. files: [{path, content, encoding?}] or [{path, delete:true}].",
     shape: { ...R, branch: z.string().optional().describe("default = default branch"), message: z.string(), base: z.string().optional().describe("branch to create `branch` from if it doesn't exist"),
-      files: z.array(z.object({ path: z.string(), content: z.string().optional(), encoding: z.enum(["utf-8", "base64"]).optional(), delete: z.boolean().optional() })).min(1).max(200),
+      files: z.array(z.object({ path: z.string(), content: z.string().optional(), encoding: z.enum(["utf-8", "base64"]).optional(), delete: z.boolean().optional(),
+        mode: z.enum(["100644", "100755"]).optional().describe("File mode for new files. Existing files keep their mode (an executable stays executable) unless you set this.") })).min(1).max(200),
       author: PERSON, force: z.boolean().default(false), confirm: z.string().optional() },
     async handler(a) {
       write("push_files", a, { branch: a.branch, files: a.files.length });
@@ -174,10 +190,15 @@ export default [
       }
       const parent = await gh("GET", `${RP(a)}/git/commits/${head}`);
       const tree = [];
+      const needsMode = files.filter((f) => !f.delete && !f.mode).map((f) => f.path);
+      const existing = needsMode.length ? await existingEntries(a, branch, parent.tree.sha, needsMode) : new Map();
       for (const f of files) {
         if (f.delete) { tree.push({ path: f.path, mode: "100644", type: "blob", sha: null }); continue; }
+        const was = existing.get(f.path);
+        if (was?.type === "commit") throw new Error(`${f.path} is a submodule; a file cannot be written there`);
+        const mode = f.mode || (was?.type === "blob" && was.mode) || "100644";
         const blob = await gh("POST", `${RP(a)}/git/blobs`, { body: { content: b64(f.content, f.encoding), encoding: "base64" } });
-        tree.push({ path: f.path, mode: "100644", type: "blob", sha: blob.sha });
+        tree.push({ path: f.path, mode, type: "blob", sha: blob.sha });
       }
       const newTree = await gh("POST", `${RP(a)}/git/trees`, { body: { base_tree: parent.tree.sha, tree } });
       const commit = await gh("POST", `${RP(a)}/git/commits`, { body: { message: a.message, tree: newTree.sha, parents: [head], author: a.author } });
@@ -192,8 +213,8 @@ export default [
     shape: { ...R, pull_number: z.number(), format: z.enum(["diff", "patch"]).default("diff"), max_chars: z.number().default(100000), offset: z.number().default(0) },
     async handler(a) {
       assertRepo(a.owner, a.repo);
-      const t = await gh("GET", `${RP(a)}/pulls/${a.pull_number}`, { headers: { Accept: `application/vnd.github.${a.format}` } });
-      return cut(typeof t === "string" ? t : JSON.stringify(t), a.max_chars, a.offset);
+      const t = await gh("GET", `${RP(a)}/pulls/${a.pull_number}`, { headers: { Accept: `application/vnd.github.${a.format}` }, text: true });
+      return cut(t, a.max_chars, a.offset);
     } },
 
   { toolset: "pulls", name: "gh_request_copilot_review",
@@ -421,4 +442,3 @@ export default [
       return (await graphql(`mutation($d:ID!,$b:String!,$r:ID){ addDiscussionComment(input:{discussionId:$d,body:$b,replyToId:$r}){ comment{ id url } } }`, { d: a.discussion_id, b: a.body, r: a.reply_to_id })).addDiscussionComment.comment;
     } },
 ];
-
